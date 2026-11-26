@@ -1,0 +1,327 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PageFrame: transaction sandbox</title>
+<meta name="description" content="Run a two-statement transfer in a browser sandbox and watch the buffer pool, disk rows and write-ahead log change with commit and rollback.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="./styles.css">
+<script src="./app.js" defer></script>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="topbar__inner">
+      <div class="brand-lockup">
+        <svg class="brand-mark" width="24" height="24" viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="3" y="3" width="7" height="7" rx="1.5" fill="currentColor"></rect>
+          <rect x="14" y="3" width="7" height="7" rx="1.5" fill="currentColor" opacity="0.55"></rect>
+          <rect x="3" y="14" width="7" height="7" rx="1.5" fill="currentColor" opacity="0.55"></rect>
+          <rect x="14" y="14" width="7" height="7" rx="1.5" fill="currentColor" opacity="0.3"></rect>
+        </svg>
+        <div>
+          <h1 class="brand">PageFrame</h1>
+          <p class="brand__sub">transaction sandbox</p>
+        </div>
+      </div>
+
+      <p class="dbpath" aria-label="Open database">
+        <span class="mono">shop.db</span>
+        <span class="dbpath__sep" aria-hidden="true">/</span>
+        <span>public.accounts</span>
+      </p>
+
+      <div class="topbar__actions">
+        <span class="session-state" id="header-state" role="status">No active transaction</span>
+        <button class="btn btn--quiet" id="btn-reset" type="button">Reset sandbox</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container workspace">
+    <noscript>
+      <p class="noscript">The sandbox needs JavaScript to run transactions. The tables below start in the committed seed state.</p>
+    </noscript>
+
+    <section class="acid" aria-labelledby="acid-heading">
+      <h2 class="visually-hidden" id="acid-heading">ACID properties at the current transaction state</h2>
+
+      <div class="acid__item">
+        <div class="acid__row">
+          <h3>Atomicity</h3>
+          <span class="state state--neutral" id="acid-atomicity-state">Idle</span>
+        </div>
+        <p class="acid__note" id="acid-atomicity-note">No writes in flight. The undo log is empty.</p>
+      </div>
+
+      <div class="acid__item">
+        <div class="acid__row">
+          <h3>Consistency</h3>
+          <span class="state state--neutral" id="acid-consistency-state">Ready</span>
+        </div>
+        <p class="acid__note" id="acid-consistency-note">CHECK balance &gt;= 0 is enforced before each write.</p>
+      </div>
+
+      <div class="acid__item">
+        <div class="acid__row">
+          <h3>Isolation</h3>
+          <span class="state state--neutral" id="acid-isolation-state">No locks</span>
+        </div>
+        <p class="acid__note" id="acid-isolation-note">No row locks are held by this session.</p>
+      </div>
+
+      <div class="acid__item">
+        <div class="acid__row">
+          <h3>Durability</h3>
+          <span class="state state--neutral" id="acid-durability-state">At rest</span>
+        </div>
+        <p class="acid__note" id="acid-durability-note">Committed rows are on disk. The WAL tail is empty.</p>
+      </div>
+    </section>
+
+    <div class="panels">
+      <section class="panel" aria-labelledby="txn-heading">
+        <header class="panel__head">
+          <div class="panel__intro">
+            <h2 id="txn-heading">Transfer transaction</h2>
+            <p class="panel__sub">Two row updates in one transaction. The second is never visible without the first.</p>
+          </div>
+          <span class="txn-id mono" id="txn-id">txn_0412</span>
+        </header>
+
+        <div class="txn-body">
+          <dl class="txn-meta">
+            <div>
+              <dt>Session</dt>
+              <dd class="mono">autocommit off</dd>
+            </div>
+            <div>
+              <dt>Isolation</dt>
+              <dd>Read committed</dd>
+            </div>
+            <div>
+              <dt>Guard</dt>
+              <dd class="mono">balance &gt;= 0</dd>
+            </div>
+          </dl>
+
+          <form class="setup" id="setup" novalidate>
+            <div class="field">
+              <label for="from-account">From account</label>
+              <select id="from-account" name="from-account">
+                <option value="ACC-1042" selected>Mira Chen (ACC-1042)</option>
+                <option value="ACC-2087">Daniel Okafor (ACC-2087)</option>
+                <option value="ACC-3351">Priya Nair (ACC-3351)</option>
+                <option value="ACC-4093">Jonas Weber (ACC-4093)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="to-account">To account</label>
+              <select id="to-account" name="to-account">
+                <option value="ACC-1042">Mira Chen (ACC-1042)</option>
+                <option value="ACC-2087" selected>Daniel Okafor (ACC-2087)</option>
+                <option value="ACC-3351">Priya Nair (ACC-3351)</option>
+                <option value="ACC-4093">Jonas Weber (ACC-4093)</option>
+              </select>
+            </div>
+            <div class="field field--amount">
+              <label for="amount">Amount (USD)</label>
+              <input id="amount" name="amount" type="number" min="0.01" step="0.01" value="250.00" inputmode="decimal">
+            </div>
+          </form>
+
+          <p class="form-error" id="form-error" role="status"></p>
+
+          <section class="plan" aria-labelledby="plan-heading">
+            <div class="section-head">
+              <h3 id="plan-heading">Statement plan</h3>
+              <span class="small mono" id="plan-progress">0 of 2 run</span>
+            </div>
+
+            <ol class="steps" id="steps">
+              <li class="step" data-state="waiting" id="stmt-1">
+                <span class="step__n mono">01</span>
+                <div class="step__main">
+                  <code class="sql" id="stmt-1-sql">UPDATE accounts SET balance = balance - 250.00 WHERE id = 'ACC-1042'</code>
+                  <p class="step__detail" id="stmt-1-detail">Mira Chen: 1,240.00 to 990.00</p>
+                </div>
+                <span class="step__state" id="stmt-1-state">waiting</span>
+              </li>
+
+              <li class="step" data-state="waiting" id="stmt-2">
+                <span class="step__n mono">02</span>
+                <div class="step__main">
+                  <code class="sql" id="stmt-2-sql">UPDATE accounts SET balance = balance + 250.00 WHERE id = 'ACC-2087'</code>
+                  <p class="step__detail" id="stmt-2-detail">Daniel Okafor: 860.00 to 1,110.00</p>
+                </div>
+                <span class="step__state" id="stmt-2-state">waiting</span>
+              </li>
+            </ol>
+
+            <div class="guard">
+              <span class="guard__label">Constraint</span>
+              <code class="guard__code">balance &gt;= 0</code>
+              <span class="state state--neutral" id="guard-state">ready</span>
+            </div>
+          </section>
+
+          <p class="notice" id="notice" role="status" hidden></p>
+
+          <section class="undo" aria-labelledby="undo-heading">
+            <div class="section-head">
+              <h3 id="undo-heading">Undo log</h3>
+              <span class="small mono" id="undo-count">0 records</span>
+            </div>
+            <ul class="undo__list" id="undo-list">
+              <li class="undo__empty">Before images appear here as statements run.</li>
+            </ul>
+          </section>
+
+          <div class="controls">
+            <button class="btn btn--primary" id="btn-primary" type="button">Begin transaction</button>
+            <button class="btn btn--danger" id="btn-rollback" type="button" hidden>Roll back</button>
+            <p class="controls__hint" id="action-hint">Begin opens a transaction. Nothing is written to disk until commit.</p>
+          </div>
+        </div>
+      </section>
+
+      <aside class="panel panel--storage" aria-labelledby="storage-heading">
+        <header class="panel__head">
+          <div class="panel__intro">
+            <h2 id="storage-heading">Storage</h2>
+            <p class="panel__sub">Updates land in the buffer pool. Only commit writes them through to the heap file.</p>
+          </div>
+          <span class="session-state" id="storage-state" role="status">consistent</span>
+        </header>
+
+        <div class="storage-body">
+          <section class="storage-block" aria-labelledby="buffer-heading">
+            <div class="section-head">
+              <h3 id="buffer-heading">Buffer pool</h3>
+              <span class="small mono" id="buffer-count">2 frames</span>
+            </div>
+
+            <div class="frame" id="frame-1">
+              <div class="frame__head">
+                <span class="mono">page 0x01</span>
+                <span class="frame__name">accounts</span>
+                <span class="frame__locks" id="frame-1-locks" hidden></span>
+                <span class="frame__state state--neutral" id="frame-1-state">clean</span>
+              </div>
+              <table class="rows">
+                <thead>
+                  <tr>
+                    <th scope="col">Account</th>
+                    <th scope="col">Owner</th>
+                    <th scope="col" class="num">Balance</th>
+                  </tr>
+                </thead>
+                <tbody id="page-1-body">
+                  <tr>
+                    <td><span class="mono">ACC-1042</span></td>
+                    <td>Mira Chen</td>
+                    <td class="num mono">1,240.00</td>
+                  </tr>
+                  <tr>
+                    <td><span class="mono">ACC-2087</span></td>
+                    <td>Daniel Okafor</td>
+                    <td class="num mono">860.00</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="frame" id="frame-2">
+              <div class="frame__head">
+                <span class="mono">page 0x02</span>
+                <span class="frame__name">accounts</span>
+                <span class="frame__state state--neutral" id="frame-2-state">clean</span>
+              </div>
+              <table class="rows">
+                <thead>
+                  <tr>
+                    <th scope="col">Account</th>
+                    <th scope="col">Owner</th>
+                    <th scope="col" class="num">Balance</th>
+                  </tr>
+                </thead>
+                <tbody id="page-2-body">
+                  <tr>
+                    <td><span class="mono">ACC-3351</span></td>
+                    <td>Priya Nair</td>
+                    <td class="num mono">2,110.00</td>
+                  </tr>
+                  <tr>
+                    <td><span class="mono">ACC-4093</span></td>
+                    <td>Jonas Weber</td>
+                    <td class="num mono">430.00</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <p class="block-note">Dirty frames hold uncommitted values. The disk table keeps the last commit.</p>
+          </section>
+
+          <section class="storage-block" aria-labelledby="disk-heading">
+            <div class="section-head">
+              <h3 id="disk-heading">Disk</h3>
+              <span class="small mono" id="disk-flush">accounts.dat, no flush yet</span>
+            </div>
+            <table class="rows rows--disk">
+              <thead>
+                <tr>
+                  <th scope="col">Account</th>
+                  <th scope="col">Owner</th>
+                  <th scope="col" class="num">Balance</th>
+                </tr>
+              </thead>
+              <tbody id="disk-body">
+                <tr>
+                  <td><span class="mono">ACC-1042</span></td>
+                  <td>Mira Chen</td>
+                  <td class="num mono">1,240.00</td>
+                </tr>
+                <tr>
+                  <td><span class="mono">ACC-2087</span></td>
+                  <td>Daniel Okafor</td>
+                  <td class="num mono">860.00</td>
+                </tr>
+                <tr>
+                  <td><span class="mono">ACC-3351</span></td>
+                  <td>Priya Nair</td>
+                  <td class="num mono">2,110.00</td>
+                </tr>
+                <tr>
+                  <td><span class="mono">ACC-4093</span></td>
+                  <td>Jonas Weber</td>
+                  <td class="num mono">430.00</td>
+                </tr>
+              </tbody>
+            </table>
+          </section>
+
+          <section class="storage-block" aria-labelledby="wal-heading">
+            <div class="section-head">
+              <h3 id="wal-heading">Write-ahead log</h3>
+              <span class="small mono" id="wal-count">0 records</span>
+            </div>
+            <ol class="wal" id="wal-list">
+              <li class="wal__empty">No records. Begin a transaction to write the first entry.</li>
+            </ol>
+          </section>
+        </div>
+      </aside>
+    </div>
+
+    <footer class="pagefoot">
+      <p>Sample rows in a browser sandbox. Reloading the page restores the seed data.</p>
+      <p class="mono">2 statements, 2 pages, WAL enabled</p>
+    </footer>
+  </main>
+</div>
+</body>
+</html>
